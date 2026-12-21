@@ -18,6 +18,13 @@ Software developer in Baden, Switzerland. Currently at [etrex GmbH](https://www.
 
 ## What I'm building
 
+### [hello-orca](https://github.com/oldjazjef/hello-orca)
+*[Website](https://oldjazjef.github.io/hello-orca/) · [Latest release](https://github.com/oldjazjef/hello-orca/releases/latest)*
+
+A self-hosted web app where people and AI agents (Claude Code and Codex) work together in one shared chat on real Git repositories. Mention a team or an agent and it becomes a job; a Coordinator splits bigger tasks into a plan you approve. Agents run in Docker containers on your own machines, their logins never leave the host, and changes arrive as pull requests for you to review. Comes with a web, desktop and Android app.
+
+`TypeScript` `Angular` `NestJS` `PostgreSQL` `Electron` `Flutter` `Docker`
+
 ### [Moat](https://github.com/oldjazjef/moat)
 *In development*
 
