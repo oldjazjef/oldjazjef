@@ -1,0 +1,123 @@
+# Deletes old build files (workflow artifacts) in all my repositories, because the storage limit counts for all of
+# them together.
+#
+# Runs only by hand (Actions → Clean up storage → Run workflow). "preview" only counts; "delete" removes for good.
+# Kept in every repository: artifacts younger than `days` and all artifacts of the newest run that has any.
+# Never touched: releases and their files, packages and container images, tags, code, archived repositories.
+#
+# This repository is public, and so are its run logs. Private repositories therefore only appear as one sum, never
+# with a repository or file name, and errors from the API are not printed.
+#
+# Needs the secret CLEANUP_TOKEN: a fine-grained token for all repositories with the repository permission Actions
+# "Read and write".
+name: Clean up storage
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Only count what would go, or delete it for good
+        type: choice
+        options: [preview, delete]
+        default: preview
+      days:
+        description: Delete files older than this many days (at least 1)
+        type: string
+        default: '3'
+
+permissions: {} # Everything goes through CLEANUP_TOKEN
+
+concurrency:
+  group: cleanup
+  cancel-in-progress: false
+
+jobs:
+  artifacts:
+    name: Old build files
+    # Only the repository owner may run this workflow (also when re-run by someone else).
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Find and delete
+        env:
+          GH_TOKEN: ${{ secrets.CLEANUP_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The secret CLEANUP_TOKEN is missing (see the top of cleanup.yml)."
+            exit 1
+          fi
+          if ! [[ "$DAYS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            echo "::error::days must be a whole number from 1 to 9999."
+            exit 1
+          fi
+          if ! repos="$(gh api --paginate 'user/repos?affiliation=owner&per_page=100' \
+            --jq '.[] | select(.archived | not) | [.full_name, .visibility] | @tsv' 2> /dev/null)"; then
+            echo "::error::The repositories could not be listed. Has CLEANUP_TOKEN expired?"
+            exit 1
+          fi
+
+          cutoff="$(date -u -d "$DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)"
+          mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
+          old='would be deleted'
+          if [ "$MODE" = delete ]; then old='deleted'; fi
+          declare -A files=() bytes=()
+          add() { files[$1]=$((${files[$1]:-0} + 1)); bytes[$1]=$((${bytes[$1]:-0} + $2)); }
+          unreadable=0
+          public=''
+
+          while IFS=$'\t' read -r repo visibility; do
+            [ -n "$repo" ] || continue
+            if ! list="$(gh api --paginate "repos/$repo/actions/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.expired | not)' < /dev/null 2> /dev/null)"; then
+              unreadable=$((unreadable + 1))
+              continue
+            fi
+            # Every artifact with its fate: old ones go, unless they belong to the newest run that has any.
+            rows="$(jq -rs --arg cutoff "$cutoff" '
+              (max_by(.created_at) | .workflow_run.id) as $newest
+              | sort_by(.created_at)[]
+              | [ (if .created_at < $cutoff and .workflow_run.id != $newest then "old" else "kept" end),
+                  .id, .size_in_bytes, .created_at[:10], (.name | gsub("[|\\s]"; " ")) ]
+              | @tsv' <<<"$list" 2> /dev/null)"
+            while IFS=$'\t' read -r fate id size created name; do
+              [ -n "$id" ] || continue
+              if [ "$fate" = old ] && [ "$MODE" = delete ] \
+                && ! gh api -X DELETE "repos/$repo/actions/artifacts/$id" --silent < /dev/null > /dev/null 2>&1; then
+                fate=failed
+              fi
+              # Anything not known to be public counts as private.
+              if [ "$visibility" = public ]; then
+                add "public $fate" "$size"
+                public+="| $repo | $name | $created | $(mb "$size") | ${fate/#old/$old} |"$'\n'
+              else
+                add "private $fate" "$size"
+              fi
+            done <<<"$rows"
+          done <<<"$repos"
+
+          report="$(
+            echo "## Clean up storage: $MODE, older than $DAYS days"
+            echo
+            echo "| Repositories | $old | kept | failed |"
+            echo '| --- | --- | --- | --- |'
+            for v in private public; do
+              printf '| %s |' "$v"
+              for fate in old kept failed; do
+                printf ' %s files, %s |' "${files["$v $fate"]:-0}" "$(mb "${bytes["$v $fate"]:-0}")"
+              done
+              echo
+            done
+            if [ -n "$public" ]; then
+              printf '\n| Public repository | File | Created | Size | |\n| --- | --- | --- | ---: | --- |\n%s' "$public"
+            fi
+          )"
+          echo "$report"
+          echo "$report" >> "$GITHUB_STEP_SUMMARY"
+          failed=$((${files["private failed"]:-0} + ${files["public failed"]:-0}))
+          if [ $((failed + unreadable)) -gt 0 ]; then
+            echo "::error::$failed files could not be deleted, $unreadable repositories could not be read."
+            exit 1
+          fi
